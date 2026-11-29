@@ -80,7 +80,7 @@ Kontrollerat automatiskt med axe-core (WCAG 2.0–2.2 A/AA) i ljust och mörkt t
 
 **Modell:** standard är **KB-Whisper base** (`KBLab/kb-whisper-base`), Kungliga bibliotekets svenska finjustering av Whisper. Den ger klart bättre svenska än OpenAI:s modeller i samma storlek. Om den inte går att ladda i webbläsaren, till exempel för att KBLab inte publicerat den i ONNX-format, byter appen automatiskt till OpenAI:s Whisper base och säger det. I inställningarna kan du välja KB-Whisper tiny eller OpenAI:s modeller.
 
-**Hastighet:** med WebGPU (finns i Chrome på många nyare Android-telefoner) körs Whisper på grafikprocessorn. Annars används WebAssembly på processorn, med upp till 4 kärnor. GitHub Pages kan inte skicka de headers som flera trådar kräver (COOP/COEP), så `coi-serviceworker.js` (MIT) lägger till dem. Sidan laddas därför om en gång vid första besöket. Inställningar → Taligenkänning visar vad som används, och diagnostikloggen visar antal trådar.
+**Hastighet:** med WebGPU (finns i Chrome på många nyare Android-telefoner) körs Whisper på grafikprocessorn. Annars används WebAssembly på processorn, med upp till 4 kärnor. GitHub Pages kan inte skicka de headers som flera trådar kräver (COOP/COEP), så `coi-serviceworker.js` (MIT) lägger till dem. Samma service worker sparar också appens egna filer (nätet först, cache som reserv), så att appen startar utan nät; taligenkänning och Claude kräver ändå uppkoppling. Sidan laddas därför om en gång vid första besöket. Inställningar → Taligenkänning visar vad som används, och diagnostikloggen visar antal trådar.
 
 Whisper räknar alltid på ett 30-sekundersfönster, så en ljudbit kostar ungefär lika mycket oavsett längd. Appen mäter hur lång tid varje bit tar och sätter bitlängden därefter, mellan 3 och 25 s. En snabb telefon får korta bitar och snabba svar. En långsam får längre bitar, så att den hinner med men svarar senare. Hinner den inte ens med 25 s bitar visas en varning: välj då KB-Whisper tiny.
 
@@ -157,6 +157,7 @@ Systemprompten (`docs/topics.js`) säger att texten är till för en person med 
 │   ├── chunker.js            # chunkning vid tystnad, VAD, hallucinationsfilter
 │   ├── topics.js             # ämneslagret: anropar Claude, tolkar svaret, håller ämneslistan
 │   ├── fonts/                # Atkinson Hyperlegible (SIL Open Font License)
+│   ├── coi-serviceworker.js  # COOP/COEP-headers och offline-cache för appens egna filer
 │   ├── manifest.webmanifest  # gör sidan installerbar som app (hemskärm/skrivbord)
 │   ├── icons/                # appikoner: SVG, 192/512 px, maskable och Apple touch-ikon
 │   └── pcm-worklet.js        # AudioWorkletProcessor: mikrofon → float32 @16 kHz
