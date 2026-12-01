@@ -19,10 +19,9 @@ Allt körs **i webbläsaren**. Whisper transkriberar talet lokalt på telefonen,
 ## Vad det gör
 
 - **Live-transkribering** av svenska med Whisper, i webbläsaren.
-- **Ämnen med förklaring**: varje ämne får ett kort namn och en mening om vad som sägs, till exempel *Kontorsflytten – Flytten till nya kontoret blir i mars.*
-- **Ämnen med förklaring** är huvudinnehållet: stora kort med ämnets namn och en mening om vad som sägs. **Nyaste ämnet överst.** Ordningen styrs av när ämnet först dök upp, så listan hoppar inte runt. Det som pratas om just nu får märket *Pratas om nu*, övriga visar när de senast nämndes (*Nämndes för 3 minuter sedan*). Sidan visar inget annat: det som sagts, fördröjningen och diagnostiken finns under Inställningar, och mikrofonknappen är diskret.
+- **Ämnen med förklaring** är huvudinnehållet: stora kort med ämnets namn och en mening om vad som sägs, till exempel *Kontorsflytten – Flytten till nya kontoret blir i mars.* **Nyaste ämnet överst.** Ordningen styrs av när ämnet först dök upp, så listan hoppar inte runt. Det som pratas om just nu får märket *Pratas om nu*, övriga visar när de senast nämndes (*Nämndes för 3 minuter sedan*). Sidan visar inget annat: det som sagts, fördröjningen och diagnostiken finns under Inställningar, och mikrofonknappen är diskret.
 - **Gamla ämnen försvinner** när de inte nämnts på 15 minuter (inställbart 5–60 minuter). Högst 8 ämnen visas (inställbart 3–12).
-- **Sparas på enheten**: samtalet (det som sagts och ämnena) sparas i webbläsarens `localStorage` och finns kvar om sidan laddas om. *Inställningar → Data → Nollställ samtalet* tar bort det.
+- **Sparas på enheten**: samtalet (det som sagts och ämnena) sparas i webbläsarens `localStorage` och finns kvar om sidan laddas om. Ett samtal som inte använts på 12 timmar tas bort när sidan öppnas. *Inställningar → Data → Nollställ samtalet* tar bort det direkt.
 
 Inte i scope: talaridentifiering, konton eller delning, analys av retorik.
 
@@ -54,12 +53,12 @@ Kontrollerat automatiskt med axe-core (WCAG 2.0–2.2 A/AA) i ljust och mörkt t
 ┌──────────────────────── Chrome på telefonen ────────────────────────┐
 │                                                                     │
 │  Mikrofon → AudioWorklet (16 kHz mono) → chunkning vid tystnad      │
-│                                              ↓ (~6 s)               │
+│                                              ↓ (3–25 s)             │
 │                                  Web Worker: Whisper (transformers.js,
 │                                  WebGPU eller WebAssembly)          │
 │                                              ↓ text                 │
 │  Ämnen + transkript    ◄──────  ämneslager ──┼──────────────────────┼──► Claude API
-│                                              │                      │   (text, var ~20 s)
+│                                              │                      │   (text, var ~10 s)
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -67,9 +66,9 @@ Kontrollerat automatiskt med axe-core (WCAG 2.0–2.2 A/AA) i ljust och mörkt t
 
 1. `AudioContext({sampleRate: 16000})`: Chrome omsamplar mikrofonen. Om det inte går omsamplar `pcm-worklet.js` själv (linjär interpolation).
 2. Workleten skickar block om 100 ms som float32.
-3. `chunker.js` samlar ljudet. Efter ~4 s väntar den på första tysta ram och klipper där, så att ord inte klipps mitt i. Kommer ingen paus klipps biten 3 s senare i den tystaste punkten. Hinner telefonen inte med görs bitarna längre (upp till 8 s), och kortare igen när den hinner (ner till 3 s).
+3. `chunker.js` samlar ljudet. Efter ~4 s väntar den på första tysta ram och klipper där, så att ord inte klipps mitt i. Kommer ingen paus klipps biten 3 s senare i den tystaste punkten. Hinner telefonen inte med görs bitarna längre (upp till 25 s), och kortare igen när den hinner (ner till 3 s), se *Taligenkänningen*. Den första biten efter att modellen laddats räknas inte, eftersom den alltid är långsam.
 4. Bitar utan tal (energibaserad VAD) hoppas över.
-5. Whisper körs i en Web Worker så att sidan inte hackar. Ligger den efter släpps de äldsta bitarna när fler än 3 väntar.
+5. Whisper körs i en Web Worker så att sidan inte hackar. Ligger den efter släpps de äldsta bitarna när fler än 3 väntar. Medan modellen laddas sparas upp till 8 bitar, och statusen visar *Förbereder*.
 6. Kända Whisper-hallucinationer ur tystnad ("Textning.nu", "Tack för att ni tittade" …) filtreras bort.
 
 > ⚠️ Vi använder inte `MediaRecorder` med timeslice. Bara den första webm-biten har header, så de följande går inte att avkoda var för sig.
@@ -92,7 +91,7 @@ Biblioteket är [transformers.js](https://github.com/huggingface/transformers.js
 
 **När:** så fort minst 8 ord har transkriberats, sedan som tätast var 10:e sekund (inställbart 5–60 s) och bara om minst 8 nya ord har kommit sedan förra anropet. Tystnad ger alltså inga anrop.
 
-**Indata:** de senaste 2 minuternas transkript (högst 8000 tecken) och föregående ämneslista, så att Claude kan **återanvända samma ämnesnamn** i stället för att hitta på nya varje gång.
+**Indata:** de senaste 2 minuternas transkript (högst 8000 tecken) och föregående ämneslista med förklaringar, så att Claude kan **återanvända samma ämnesnamn** i stället för att hitta på nya varje gång, och **behålla förklaringen ordagrant** när inget nytt har sagts om ämnet. Då byts inte texten på korten i onödan.
 
 **Utdata:** strukturerad JSON via verktyget `report_topics` med `strict: true`. Modellen är `claude-haiku-5-5`, som tillåter ett tvingat verktygsanrop, så svaret är alltid ett anrop som följer schemat:
 
@@ -109,11 +108,11 @@ Systemprompten (`docs/topics.js`) säger att texten är till för en person med 
 
 **Ämneslistan:**
 - Varje ämne minns när det först dök upp (`firstSeen`) och när Claude senast nämnde det (`lastMentioned`). Listan sorteras på `firstSeen`, nyaste överst.
-- *Pratas om nu*: ämnet fanns med i Claudes senaste svar, med vikt minst 0,4, och svaret är högst 90 s gammalt.
+- *Pratas om nu*: ämnet fanns med i Claudes senaste svar, med vikt minst 0,4, och svaret är högst 90 s gammalt. Har ämnet redan märket räcker vikt 0,25 för att det ska sitta kvar, så att det inte blinkar av och på.
 - Ett ämne som inte nämnts på 15 minuter tas bort. Förklaringen uppdateras när Claude säger något nytt om ämnet.
 - **Ämnesstabilitet:** om Claude döper om ett ämne men orden i stort sett är desamma (Jaccard ≥ 0,5) behålls det gamla namnet.
 
-**Felhantering:** timeout på 15 s. Vid fel behålls senaste ämnen och de avklingar, och ett nytt försök görs vid nästa intervall. Indikatorn i sidhuvudet visar `offline` (inget nät, timeout) eller `fel` (HTTP-fel, avböjd förfrågan, svar utan verktygsanrop).
+**Felhantering:** timeout på 15 s, som gäller tills hela svaret är läst. Vid fel behålls senaste ämnen och de avklingar, och ett nytt försök görs vid nästa intervall, även om inget nytt har sagts. Indikatorn i sidhuvudet visar `offline` (inget nät, timeout) eller `fel` (HTTP-fel, avböjd förfrågan, svar utan verktygsanrop).
 
 **Kostnad:** som mest ett anrop per ~10 s med några tusen tokens in och ett par hundra ut. Med Haiku blir en timmes samtal billigt. Under Inställningar → Kostnad för Claude visas en uppskattad kostnad i USD (utifrån tokens och listpriset, se `PRICES` i `topics.js`) för det här samtalet, i dag, den här månaden och totalt. Totalen sparas på enheten, finns kvar när samtalet nollställs och kan nollställas separat.
 
@@ -135,7 +134,7 @@ Systemprompten (`docs/topics.js`) säger att texten är till för en person med 
 | Sidan själv | GitHub Pages | Vid varje besök |
 | transformers.js 4.3.2 och ONNX Runtime | jsDelivr (`cdn.jsdelivr.net`), låst version | Första gången, sedan från cache |
 | Whisper-modellen | Hugging Face (`huggingface.co`) | Första gången, sedan från cache |
-| Transkriberad text (aldrig ljud) | Anthropic (`api.anthropic.com`) | Ungefär var 20:e sekund medan du pratar |
+| Transkriberad text (aldrig ljud) | Anthropic (`api.anthropic.com`) | Som tätast var 10:e sekund medan du pratar |
 
 `tests/network.test.mjs` kontrollerar att vår egen kod inte anropar något annat än Anthropic och jsDelivr.
 
@@ -186,7 +185,7 @@ Mikrofonen kräver `https://` eller `localhost`.
 - [x] Mikrofon → PCM → chunkning i webbläsaren
 - [x] Whisper i webbläsaren (KB-Whisper base, OpenAI:s base som reserv)
 - [x] Ämneslager med Claude: ämnen med förklaring på lättläst svenska, nyaste överst (ordmolnet borttaget)
-- [x] Inställningar: nyckel, halveringstid, antal ord, intervall, modell, reset, export
+- [x] Inställningar: nyckel, intervall, antal ämnen, hur länge ämnen visas, modell, utseende, kostnad, nollställ, export
 - [ ] Offline-läge (valfritt): lokal språkmodell i webbläsaren i stället för Claude
 
 ---
@@ -196,5 +195,6 @@ Mikrofonen kräver `https://` eller `localhost`.
 - **Whisper i webbläsaren på telefon** är det största osäkerhetsmomentet: hastigheten beror på WebGPU, och KB-Whisper kanske inte finns i ONNX-format.
 - **Första nedladdningen** är stor (modell plus ONNX Runtime). Gör den gärna på wifi.
 - **Ämnena kräver nät:** utan uppkoppling eller nyckel visas bara det som sägs.
-- **Fördröjning:** första ämnena dyker upp efter ~20 ord plus svarstiden från Claude.
+- **Fördröjning:** första ämnena dyker upp efter 8 ord plus svarstiden från Claude.
 - **Integritet:** transkriberad text skickas till Anthropic när Claude är på. Av/på finns i inställningarna.
+- **Samtycke:** Talmoln lyssnar på alla som pratar, inte bara den som använder appen. Berätta för de andra i samtalet att appen används, och be om lov innan du startar den.

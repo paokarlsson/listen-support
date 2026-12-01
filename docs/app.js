@@ -17,6 +17,7 @@ const KEY_STORAGE = 'talmoln.apiKey';
 const SETTINGS_STORAGE = 'talmoln.settings';
 const SESSION_STORAGE = 'talmoln.session';  // samtalet, så att det överlever en omladdning
 const MAX_SAVED_SEGMENTS = 1000;
+const SESSION_EXPIRE_S = 12 * 3600; // ett sparat samtal som inte använts på så länge tas bort
 
 // ---------------------------------------------------------------- Lagring
 
@@ -29,7 +30,7 @@ const store = {
 const SETTINGS_VERSION = 2;
 const DEFAULT_SETTINGS = {
   v: SETTINGS_VERSION, keepMinutes: 15, maxShown: 8, interval: 10, llmEnabled: true,
-  model: 'KBLab/kb-whisper-base', showTranscript: true, showSummaries: true,
+  model: 'KBLab/kb-whisper-base', showSummaries: true,
   theme: 'auto', textSize: 'normal', reduceMotion: false,
 };
 let settings = { ...DEFAULT_SETTINGS };
@@ -360,6 +361,12 @@ function restoreSession() {
   let data;
   try { data = JSON.parse(window.localStorage.getItem(SESSION_STORAGE) || 'null'); } catch { data = null; }
   if (!data || data.v !== 1) return;
+  // Integritet: ett gammalt samtal ligger inte kvar på enheten i onödan.
+  if (!Number.isFinite(data.savedAt) || Date.now() / 1000 - data.savedAt > SESSION_EXPIRE_S) {
+    clearSession();
+    log('Ett sparat samtal som inte använts på 12 timmar togs bort');
+    return;
+  }
   state.segments = Array.isArray(data.segments) ? data.segments.filter((x) => typeof x?.text === 'string') : [];
   if (Number.isFinite(data.startedAt)) state.startedAt = data.startedAt;
   state.wordsSinceTopics = Number(data.wordsSinceTopics) || 0;

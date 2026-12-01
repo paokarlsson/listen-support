@@ -123,8 +123,7 @@ export class TopicLayer {
     this.clock = clock || (() => Date.now() / 1000);
     // Anropas efter varje lyckat svar: { inputTokens, outputTokens, costUsd }.
     this.onUsage = onUsage || null;
-    this.topics = new Map(); // norm(label) → { label, score, updated, keywords, summary }
-    this.now = null;         // { text, at }: vad samtalet handlar om just nu
+    this.topics = new Map(); // norm(label) → { label, score, updated, keywords, summary, … }
     this.status = 'pending';
     this.lastError = null;
     this.lastSuccess = null;
@@ -146,7 +145,7 @@ export class TopicLayer {
 
   setEnabled(on) {
     this.enabled = !!on;
-    if (!this.enabled) { this.topics.clear(); this.now = null; } // integritet: allt från Claude försvinner direkt
+    if (!this.enabled) this.topics.clear(); // integritet: allt från Claude försvinner direkt
   }
 
   resetUsage() {
@@ -155,7 +154,6 @@ export class TopicLayer {
 
   reset() {
     this.topics.clear();
-    this.now = null;
     this.lastSuccess = null;
     this.lastSuccessAt = null;
     this.lastAttempt = 0;
@@ -191,14 +189,6 @@ export class TopicLayer {
     return t.score * Math.exp(-Math.LN2 * dt / this.cfg.halfLifeSeconds);
   }
 
-  setHalfLife(seconds, now = this.clock()) {
-    for (const t of this.topics.values()) {
-      t.score = this.scoreAt(t, now);
-      t.updated = now;
-    }
-    this.cfg.halfLifeSeconds = Math.max(5, Number(seconds));
-  }
-
   /** Ämnen som fortfarande ska visas, med avklingad vikt. Gamla ämnen rensas bort.
    *  Ordning: nyaste ämnet (först nämnt senast) överst, så att listan inte hoppar runt. */
   current(now = this.clock()) {
@@ -224,7 +214,6 @@ export class TopicLayer {
   serialize() {
     return {
       topics: [...this.topics.values()].map((t) => ({ ...t })),
-      now: this.now,
       lastSuccess: this.lastSuccess,
       lastSuccessAt: this.lastSuccessAt,
       usage: { ...this.usage },
@@ -245,7 +234,6 @@ export class TopicLayer {
         live: typeof t.live === 'boolean' ? t.live : (Number(t.lastWeight) || 0) >= this.cfg.activeWeight,
       });
     }
-    this.now = data.now?.text ? { text: data.now.text, at: data.now.at } : null;
     this.lastSuccess = Number.isFinite(data.lastSuccess) ? data.lastSuccess : null;
     this.lastSuccessAt = Number.isFinite(data.lastSuccessAt) ? data.lastSuccessAt : null;
     if (data.usage) this.usage = { ...this.usage, ...data.usage };
@@ -391,13 +379,9 @@ export class TopicLayer {
   // -- sammanvägning över tid --------------------------------------------------
 
   /** Väv in ett nytt svar: blanda med de avklingade gamla vikterna och fånga namnbyten.
-   *  Tar emot verktygets indata ({ now, topics }) eller bara listan med ämnen. */
+   *  Tar emot verktygets indata ({ topics }) eller bara listan med ämnen. */
   apply(result, now) {
     const rawTopics = Array.isArray(result) ? result : result?.topics;
-    if (!Array.isArray(result) && typeof result?.now === 'string') {
-      const text = result.now.trim();
-      if (text) this.now = { text, at: now };
-    }
     const cleaned = [];
     for (const item of (rawTopics || []).slice(0, this.cfg.maxTopics)) {
       if (!item || typeof item !== 'object') continue;
