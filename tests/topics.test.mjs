@@ -2,8 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { TopicLayer, TOOL_NAME, API_URL, callCost } from '../docs/topics.js';
 
-const toolResponse = (topics, usage = [1200, 80], now = '') => ({
-  content: [{ type: 'tool_use', id: 't', name: TOOL_NAME, input: { now, topics } }],
+const toolResponse = (topics, usage = [1200, 80]) => ({
+  content: [{ type: 'tool_use', id: 't', name: TOOL_NAME, input: { topics } }],
   stop_reason: 'tool_use', usage: { input_tokens: usage[0], output_tokens: usage[1] },
 });
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -82,6 +82,40 @@ test('föregående ämnen skickas med', async () => {
   assert.match(bodies[1].messages[0].content, /"label":"Budget"/);
 });
 
+test('förra förklaringen skickas med och prompten ber om att behålla den', async () => {
+  const bodies = [];
+  const { layer, clock } = layerWith(async (_u, init) => {
+    bodies.push(JSON.parse(init.body));
+    return json(200, toolResponse([{ label: 'Budget', summary: 'Budgeten räcker nästan inte.', weight: 0.8, keywords: ['budgeten'] }]));
+  });
+  await layer.refresh('budgeten');
+  clock.t += 30;
+  await layer.refresh('budgeten igen');
+  assert.match(bodies[1].messages[0].content, /"summary":"Budgeten räcker nästan inte\."/);
+  assert.match(bodies[1].system, /summary från föregående lista ordagrant/);
+});
+
+test('timeouten gäller även medan svaret läses', async () => {
+  const { layer } = layerWith(async (_u, init) => new Response(new ReadableStream({
+    start(c) {
+      c.enqueue(new TextEncoder().encode('{"content":'));
+      init.signal.addEventListener('abort', () => c.error(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+    },
+  }), { status: 200 }), { timeoutSeconds: 0.05 });
+  assert.equal(await layer.refresh('text'), false);
+  assert.equal(layer.info().status, 'offline');
+  assert.equal(layer.lastError, 'Timeout');
+  assert.equal(layer.inFlight, false);
+});
+
+test('testKey ger upp efter timeouten', async () => {
+  const { layer } = layerWith(async (_u, init) => new Promise((_, rej) => init.signal.addEventListener('abort',
+    () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })))), { timeoutSeconds: 0.05 });
+  const res = await layer.testKey();
+  assert.equal(res.ok, false);
+  assert.match(res.message, /Inget svar/);
+});
+
 const failures = [
   ['nätverksfel', async () => { throw new TypeError('Failed to fetch'); }, 'offline'],
   ['timeout', async (_u, init) => new Promise((_, rej) => init.signal.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })))), 'offline'],
@@ -130,23 +164,13 @@ test('vikter blandas och omdöpta ämnen känns igen', () => {
   assert.ok(Math.abs(t[0].score - (0.25 + 0.1)) < 1e-9);
 });
 
-test('byte av halveringstid behåller nuvarande vikter', () => {
-  const { layer, clock } = layerWith(null, { halfLifeSeconds: 100 });
-  layer.apply([{ label: 'Budget', weight: 1, keywords: [] }], 1000);
-  clock.t = 1100;
-  layer.setHalfLife(10);
-  assert.ok(Math.abs(layer.current()[0].score - 0.5) < 1e-9);
-  clock.t = 1110;
-  assert.ok(Math.abs(layer.current()[0].score - 0.25) < 1e-9);
-});
-
 test('svaret ger en mening per ämne på lättläst svenska', async () => {
   let body;
   const { layer, clock } = layerWith(async (_u, init) => {
     body = JSON.parse(init.body);
     return json(200, toolResponse(
       [{ label: 'Kontorsflytten', summary: 'Flytten till nya kontoret blir i mars.', weight: 0.9, keywords: ['flytten'] }],
-      [900, 60], 'Ni pratar om flytten till nya kontoret.',
+      [900, 60],
     ));
   });
   await layer.refresh('flytten till nya kontoret blir i mars');
@@ -157,23 +181,21 @@ test('svaret ger en mening per ämne på lättläst svenska', async () => {
   assert.equal(layer.current()[0].summary, 'Flytten till nya kontoret blir i mars.');
 });
 
-test('tom just-nu-mening behåller den förra, och av/på tömmer den', () => {
+test('av/på tömmer ämnena direkt', () => {
   const { layer } = layerWith(null);
-  layer.apply({ now: 'Budgeten är tight.', topics: [] }, 1000);
-  layer.apply({ now: '', topics: [] }, 1010);
-  assert.equal(layer.now.text, 'Budgeten är tight.');
+  layer.apply({ topics: [{ label: 'Budget', summary: 'a', weight: 0.9, keywords: [] }] }, 1000);
   layer.setEnabled(false);
-  assert.equal(layer.now, null);
+  assert.equal(layer.topics.size, 0);
 });
 
 test('nyaste ämnet överst, och ordningen hoppar inte när ett gammalt ämne nämns igen', () => {
   const { layer } = layerWith(null);
-  layer.apply({ now: '', topics: [{ label: 'Budget', summary: 'a', weight: 0.9, keywords: [] }] }, 1000);
-  layer.apply({ now: '', topics: [{ label: 'Flytten', summary: 'b', weight: 0.9, keywords: [] }] }, 1010);
-  layer.apply({ now: '', topics: [{ label: 'Semester', summary: 'c', weight: 0.9, keywords: [] }] }, 1020);
+  layer.apply({ topics: [{ label: 'Budget', summary: 'a', weight: 0.9, keywords: [] }] }, 1000);
+  layer.apply({ topics: [{ label: 'Flytten', summary: 'b', weight: 0.9, keywords: [] }] }, 1010);
+  layer.apply({ topics: [{ label: 'Semester', summary: 'c', weight: 0.9, keywords: [] }] }, 1020);
   assert.deepEqual(layer.current(1020).map((t) => t.label), ['Semester', 'Flytten', 'Budget']);
   // Budget pratas om igen: står kvar på sin plats men märks som aktuellt.
-  layer.apply({ now: '', topics: [{ label: 'Budget', summary: 'a2', weight: 0.8, keywords: [] }] }, 1030);
+  layer.apply({ topics: [{ label: 'Budget', summary: 'a2', weight: 0.8, keywords: [] }] }, 1030);
   const list = layer.current(1031);
   assert.deepEqual(list.map((t) => t.label), ['Semester', 'Flytten', 'Budget']);
   assert.deepEqual(list.map((t) => t.active), [false, false, true]);
@@ -182,7 +204,7 @@ test('nyaste ämnet överst, och ordningen hoppar inte när ett gammalt ämne n�
 
 test('"pratas om nu" kräver tydlig vikt i senaste svaret och slocknar efter en stund', () => {
   const { layer } = layerWith(null, { activeSeconds: 90, activeWeight: 0.4 });
-  layer.apply({ now: '', topics: [
+  layer.apply({ topics: [
     { label: 'Budget', summary: 'a', weight: 0.9, keywords: [] },
     { label: 'Väder', summary: 'b', weight: 0.1, keywords: [] }] }, 1000);
   const by = (t) => Object.fromEntries(layer.current(t).map((x) => [x.label, x.active]));
@@ -190,23 +212,39 @@ test('"pratas om nu" kräver tydlig vikt i senaste svaret och slocknar efter en 
   assert.deepEqual(by(1100), { Budget: false, Väder: false });
 });
 
+test('"pratas om nu" blinkar inte kring gränsen (hysteres)', () => {
+  const { layer } = layerWith(null, { activeSeconds: 90, activeWeight: 0.4, activeReleaseWeight: 0.25 });
+  const at = (t, w) => {
+    layer.apply({ topics: [{ label: 'Budget', summary: 'a', weight: w, keywords: [] }] }, t);
+    return layer.current(t)[0].active;
+  };
+  assert.equal(at(1000, 0.35), false); // under 0,4: tänds inte
+  assert.equal(at(1010, 0.45), true);  // över 0,4: tänds
+  assert.equal(at(1020, 0.3), true);   // sitter kvar över 0,25
+  assert.equal(at(1030, 0.2), false);  // släcks under 0,25
+  assert.equal(at(1040, 0.3), false);  // måste upp till 0,4 igen
+  // Ett svar utan ämnet släcker märket, så nästa gång krävs 0,4 igen.
+  at(1050, 0.5);
+  layer.apply({ topics: [{ label: 'Väder', summary: 'b', weight: 0.9, keywords: [] }] }, 1060);
+  assert.equal(at(1070, 0.3), false);
+});
+
 test('ämnen som inte nämnts på keepSeconds försvinner ur listan', () => {
   const { layer } = layerWith(null, { keepSeconds: 600 });
-  layer.apply({ now: '', topics: [{ label: 'Budget', summary: 'a', weight: 1, keywords: [] }] }, 1000);
+  layer.apply({ topics: [{ label: 'Budget', summary: 'a', weight: 1, keywords: [] }] }, 1000);
   assert.equal(layer.current(1599).length, 1);
   assert.equal(layer.current(1601).length, 0);
 });
 
 test('ämnena kan sparas och återställas (överlever omladdning)', () => {
   const { layer } = layerWith(null, { halfLifeSeconds: 60 });
-  layer.apply({ now: 'Ni pratar om budgeten.', topics: [{ label: 'Budget', summary: 'Budgeten är tight.', weight: 1, keywords: ['budgeten'] }] }, 1000);
+  layer.apply({ topics: [{ label: 'Budget', summary: 'Budgeten är tight.', weight: 1, keywords: ['budgeten'] }] }, 1000);
   layer.usage.calls = 3;
   const saved = JSON.parse(JSON.stringify(layer.serialize()));
   const { layer: fresh } = layerWith(null, { halfLifeSeconds: 60 });
   fresh.restore(saved);
   assert.equal(fresh.current(1060)[0].firstSeen, 1000);
   assert.equal(fresh.current(1060)[0].active, true);
-  assert.deepEqual(fresh.now, { text: 'Ni pratar om budgeten.', at: 1000 });
   const [t] = fresh.current(1060);
   assert.equal(t.label, 'Budget');
   assert.equal(t.summary, 'Budgeten är tight.');

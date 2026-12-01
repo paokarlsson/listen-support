@@ -1,10 +1,11 @@
 // Talmoln i webbläsaren: mikrofon → AudioWorklet → chunkning → Whisper (Web Worker)
-// → transkript → Claude (ämnen) → ordmoln. Ingen server behövs.
+// → transkript → Claude (ämnen) → ämneskort. Ingen server behövs.
 import { Chunker, cleanText, countWords } from './chunker.js';
 import { TopicLayer } from './topics.js';
 
 const $ = (id) => document.getElementById(id);
 const MAX_BACKLOG = 3;            // fler väntande bitar än så = vi ligger efter, släng de äldsta
+const MAX_BACKLOG_LOADING = 8;    // medan Whisper laddas: spara mer tal tills modellen är redo
 // en bit som tar längre tid än så: Whisper har hängt sig (testerna kan korta tiden)
 const TRANSCRIBE_TIMEOUT_S = window.__TALMOLN_TIMEOUT_S__ || 45;
 const AUDIO_SILENT_S = 4;         // inga ljudblock på så länge: mikrofonen har stannat
@@ -16,6 +17,7 @@ const KEY_STORAGE = 'talmoln.apiKey';
 const SETTINGS_STORAGE = 'talmoln.settings';
 const SESSION_STORAGE = 'talmoln.session';  // samtalet, så att det överlever en omladdning
 const MAX_SAVED_SEGMENTS = 1000;
+const SESSION_EXPIRE_S = 12 * 3600; // ett sparat samtal som inte använts på så länge tas bort
 
 // ---------------------------------------------------------------- Lagring
 
@@ -28,7 +30,7 @@ const store = {
 const SETTINGS_VERSION = 2;
 const DEFAULT_SETTINGS = {
   v: SETTINGS_VERSION, keepMinutes: 15, maxShown: 8, interval: 10, llmEnabled: true,
-  model: 'KBLab/kb-whisper-base', showTranscript: true, showSummaries: true,
+  model: 'KBLab/kb-whisper-base', showSummaries: true,
   theme: 'auto', textSize: 'normal', reduceMotion: false,
 };
 let settings = { ...DEFAULT_SETTINGS };
@@ -167,7 +169,8 @@ function createWorker() {
 function ensureModel() {
   if (state.asr.worker) return;
   const worker = createWorker();
-  state.asr = { worker, status: 'loading', model: settings.model, device: null, error: null };
+  // warm: första transkriberingen är långsam (uppvärmning) och räknas inte när bitlängden anpassas.
+  state.asr = { worker, status: 'loading', model: settings.model, device: null, error: null, warm: false };
   log(`Laddar Whisper (${settings.model})`);
   worker.onmessage = ({ data }) => { if (state.asr.worker === worker) onWorkerMessage(data); };
   worker.onerror = (e) => {
@@ -216,6 +219,7 @@ function onWorkerMessage(msg) {
       + (msg.device === 'wasm' ? `, ${msg.threads} trådar av ${msg.cores ?? '?'} kärnor, isolerad: ${msg.isolated ? 'ja' : 'nej'}` : ''));
     for (const e of msg.errors || []) log(`  provade först: ${e}`);
     renderAsr();
+    setStatus();
     pump();
   } else if (msg.type === 'error' && msg.stage === 'load') {
     Object.assign(state.asr, { status: 'error', error: msg.message });
@@ -234,7 +238,8 @@ function onWorkerMessage(msg) {
 function enqueue(chunk) {
   chunk.receivedAt = Date.now() / 1000;
   state.queue.push(chunk);
-  while (state.queue.length > MAX_BACKLOG) {
+  const limit = state.asr.status === 'ready' ? MAX_BACKLOG : MAX_BACKLOG_LOADING;
+  while (state.queue.length > limit) {
     state.queue.shift();
     log('Transkriberingen ligger efter – hoppar över en bit');
   }
@@ -258,13 +263,18 @@ function onTranscript({ id, text, ms }) {
   state.pending.delete(id);
   state.busy = false;
   state.workerRestarts = 0;
-  if (chunk) {
+  if (chunk && !state.asr.warm) {
+    state.asr.warm = true;
+    log(`Första biten (uppvärmning): ${(ms / 1000).toFixed(1)} s för ${chunk.durationS.toFixed(1)} s ljud`);
+  } else if (chunk) {
     // Hinner telefonen med? Tar en bit längre tid än den är lång växer kön.
     state.slowChunks = ms > chunk.durationS * 1000 ? state.slowChunks + 1 : 0;
     adaptChunkLength(ms / 1000, chunk.durationS);
     if (state.slowChunks === 3) {
       log(`Whisper är för långsam: ${(ms / 1000).toFixed(1)} s för ${chunk.durationS.toFixed(1)} s ljud`);
     }
+  }
+  if (chunk) {
     state.lastLatency = Math.round((Date.now() / 1000 - chunk.receivedAt) * 1000);
     const clean = cleanText(text || '');
     if (clean) {
@@ -312,10 +322,12 @@ async function maybeRefreshTopics() {
   if (!topics.shouldCall(state.wordsSinceTopics)) return;
   const transcript = transcriptWindow();
   if (!transcript) return;
+  const words = state.wordsSinceTopics;
   state.wordsSinceTopics = 0;
   const req = topics.refresh(transcript);
   renderLlm();
-  await req;
+  // Misslyckades anropet räknas orden igen, så att nästa intervall försöker på nytt.
+  if (!(await req) && topics.active) state.wordsSinceTopics += words;
   renderSummaries();
   renderLlm();
   saveSession();
@@ -349,6 +361,12 @@ function restoreSession() {
   let data;
   try { data = JSON.parse(window.localStorage.getItem(SESSION_STORAGE) || 'null'); } catch { data = null; }
   if (!data || data.v !== 1) return;
+  // Integritet: ett gammalt samtal ligger inte kvar på enheten i onödan.
+  if (!Number.isFinite(data.savedAt) || Date.now() / 1000 - data.savedAt > SESSION_EXPIRE_S) {
+    clearSession();
+    log('Ett sparat samtal som inte använts på 12 timmar togs bort');
+    return;
+  }
   state.segments = Array.isArray(data.segments) ? data.segments.filter((x) => typeof x?.text === 'string') : [];
   if (Number.isFinite(data.startedAt)) state.startedAt = data.startedAt;
   state.wordsSinceTopics = Number(data.wordsSinceTopics) || 0;
@@ -547,6 +565,8 @@ function topicWhen(t, nowS) {
 
 /** Ämneskorten: nyaste ämnet överst. Byggs bara om när något har ändrats. */
 let knownTopics = new Set();
+// Av medan sidan startar, så att ämnen ur ett sparat samtal inte läses upp som nya.
+let announceTopics = false;
 function renderTopics(nowS = Date.now() / 1000) {
   const list = $('topic-list');
   const items = topics.enabled ? topics.current(nowS).slice(0, topics.cfg.maxShown) : [];
@@ -554,12 +574,11 @@ function renderTopics(nowS = Date.now() / 1000) {
   const key = view.map((t) => `${t.label}|${t.summary}|${t.active}|${t.when}`).join('\n');
   if (list.dataset.key === key) return;
   list.dataset.key = key;
-  const seen = new Set();
+  const isNew = (t) => announceTopics && !knownTopics.has(t.label);
   list.replaceChildren(...view.map((t) => {
-    seen.add(t.label);
     const li = document.createElement('li');
     li.className = 'topic';
-    if (!knownTopics.has(t.label) && knownTopics.size) li.classList.add('new');
+    if (isNew(t)) li.classList.add('new');
     if (!t.active && nowS - t.lastMentioned > 5 * 60) li.classList.add('old');
     li.style.setProperty('--topic-color', topicColor(t.label));
     const head = Object.assign(document.createElement('div'), { className: 't-head' });
@@ -571,9 +590,9 @@ function renderTopics(nowS = Date.now() / 1000) {
     if (t.summary) li.append(Object.assign(document.createElement('p'), { className: 't-summary', textContent: t.summary }));
     return li;
   }));
-  const fresh = view.filter((t) => knownTopics.size && !knownTopics.has(t.label));
+  const fresh = view.filter(isNew);
   if (fresh.length) $('announcer').textContent = fresh.map((t) => `Nytt ämne: ${t.label}. ${t.summary}`).join(' ');
-  knownTopics = seen.size ? seen : knownTopics;
+  knownTopics = new Set(view.map((t) => t.label));
 }
 
 function addSegment(text) {
@@ -590,7 +609,8 @@ function setStatus() {
     || (state.audio && state.audio.ctx.state !== 'running') || state.restarting);
   $('status').classList.add('online');
   $('status').classList.toggle('recording', state.recording && !paused);
-  $('status-text').textContent = !state.recording ? 'Redo' : paused ? 'Pausad' : 'Lyssnar';
+  const preparing = state.recording && !paused && state.asr.status === 'loading';
+  $('status-text').textContent = !state.recording ? 'Redo' : paused ? 'Pausad' : preparing ? 'Förbereder' : 'Lyssnar';
 }
 
 function updateInfo() {
@@ -665,8 +685,8 @@ function renderLlm() {
     : '';
   renderCost();
   setNotice(!llm.hasKey
-    ? 'Ordmolnet kommer från Claude. Ange din Anthropic API-nyckel under Inställningar. Det som sägs skrivs ut ändå.'
-    : !llm.enabled ? 'Ämnen med Claude är avslaget, så molnet är tomt. Slå på det under Inställningar.'
+    ? 'Ämnena kommer från Claude. Lägg in din Anthropic API-nyckel under Inställningar.'
+    : !llm.enabled ? 'Ämnen med Claude är avslaget, så inga ämnen visas. Slå på det under Inställningar.'
       : llm.status === 'error' ? `Claude svarade med ett fel: ${llm.reason}` : '');
 }
 
@@ -759,6 +779,20 @@ function saveKey() {
   renderLlm();
 }
 $('save-key').addEventListener('click', saveKey);
+// Enter i nyckelfältet sparar nyckeln i stället för att stänga dialogen.
+$('api-key').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter') return;
+  e.preventDefault();
+  saveKey();
+});
+// Ändrat "Kom ihåg" för en sparad nyckel: flytta den direkt.
+$('remember-key').addEventListener('change', () => {
+  if (topics.hasKey && $('api-key').value.trim() === topics.apiKey) saveKey();
+});
+// Stängs dialogen (Klar, krysset, Escape) med en ändrad nyckel i fältet: spara den.
+$('settings').addEventListener('close', () => {
+  if ($('api-key').value.trim() !== topics.apiKey) saveKey();
+});
 $('test-key').addEventListener('click', async () => {
   saveKey();
   if (!topics.hasKey) return;
@@ -794,7 +828,7 @@ $('copy-log').addEventListener('click', async () => {
 });
 
 $('reset').addEventListener('click', () => {
-  if (!confirm('Nollställa samtalet? Det som sagts, ämnena och Just nu tas bort från den här enheten.')) return;
+  if (!confirm('Nollställa samtalet? Det som sagts och ämnena tas bort från den här enheten.')) return;
   clearSession();
   state.segments = [];
   state.wordsSinceTopics = 0;
@@ -855,6 +889,7 @@ setStatus();
 setMicButton();
 renderLlm();
 renderSummaries();
+announceTopics = true;
 setInterval(maybeRefreshTopics, 1000);
 setInterval(watchdog, WATCHDOG_MS);
 setInterval(() => { if (topics.topics.size) renderSummaries(); renderLlm(); }, 2000);
