@@ -321,10 +321,12 @@ async function maybeRefreshTopics() {
   if (!topics.shouldCall(state.wordsSinceTopics)) return;
   const transcript = transcriptWindow();
   if (!transcript) return;
+  const words = state.wordsSinceTopics;
   state.wordsSinceTopics = 0;
   const req = topics.refresh(transcript);
   renderLlm();
-  await req;
+  // Misslyckades anropet räknas orden igen, så att nästa intervall försöker på nytt.
+  if (!(await req) && topics.active) state.wordsSinceTopics += words;
   renderSummaries();
   renderLlm();
   saveSession();

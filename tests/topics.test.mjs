@@ -82,6 +82,40 @@ test('föregående ämnen skickas med', async () => {
   assert.match(bodies[1].messages[0].content, /"label":"Budget"/);
 });
 
+test('förra förklaringen skickas med och prompten ber om att behålla den', async () => {
+  const bodies = [];
+  const { layer, clock } = layerWith(async (_u, init) => {
+    bodies.push(JSON.parse(init.body));
+    return json(200, toolResponse([{ label: 'Budget', summary: 'Budgeten räcker nästan inte.', weight: 0.8, keywords: ['budgeten'] }]));
+  });
+  await layer.refresh('budgeten');
+  clock.t += 30;
+  await layer.refresh('budgeten igen');
+  assert.match(bodies[1].messages[0].content, /"summary":"Budgeten räcker nästan inte\."/);
+  assert.match(bodies[1].system, /summary från föregående lista ordagrant/);
+});
+
+test('timeouten gäller även medan svaret läses', async () => {
+  const { layer } = layerWith(async (_u, init) => new Response(new ReadableStream({
+    start(c) {
+      c.enqueue(new TextEncoder().encode('{"content":'));
+      init.signal.addEventListener('abort', () => c.error(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+    },
+  }), { status: 200 }), { timeoutSeconds: 0.05 });
+  assert.equal(await layer.refresh('text'), false);
+  assert.equal(layer.info().status, 'offline');
+  assert.equal(layer.lastError, 'Timeout');
+  assert.equal(layer.inFlight, false);
+});
+
+test('testKey ger upp efter timeouten', async () => {
+  const { layer } = layerWith(async (_u, init) => new Promise((_, rej) => init.signal.addEventListener('abort',
+    () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })))), { timeoutSeconds: 0.05 });
+  const res = await layer.testKey();
+  assert.equal(res.ok, false);
+  assert.match(res.message, /Inget svar/);
+});
+
 const failures = [
   ['nätverksfel', async () => { throw new TypeError('Failed to fetch'); }, 'offline'],
   ['timeout', async (_u, init) => new Promise((_, rej) => init.signal.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })))), 'offline'],
@@ -188,6 +222,23 @@ test('"pratas om nu" kräver tydlig vikt i senaste svaret och slocknar efter en 
   const by = (t) => Object.fromEntries(layer.current(t).map((x) => [x.label, x.active]));
   assert.deepEqual(by(1000), { Budget: true, Väder: false });
   assert.deepEqual(by(1100), { Budget: false, Väder: false });
+});
+
+test('"pratas om nu" blinkar inte kring gränsen (hysteres)', () => {
+  const { layer } = layerWith(null, { activeSeconds: 90, activeWeight: 0.4, activeReleaseWeight: 0.25 });
+  const at = (t, w) => {
+    layer.apply({ topics: [{ label: 'Budget', summary: 'a', weight: w, keywords: [] }] }, t);
+    return layer.current(t)[0].active;
+  };
+  assert.equal(at(1000, 0.35), false); // under 0,4: tänds inte
+  assert.equal(at(1010, 0.45), true);  // över 0,4: tänds
+  assert.equal(at(1020, 0.3), true);   // sitter kvar över 0,25
+  assert.equal(at(1030, 0.2), false);  // släcks under 0,25
+  assert.equal(at(1040, 0.3), false);  // måste upp till 0,4 igen
+  // Ett svar utan ämnet släcker märket, så nästa gång krävs 0,4 igen.
+  at(1050, 0.5);
+  layer.apply({ topics: [{ label: 'Väder', summary: 'b', weight: 0.9, keywords: [] }] }, 1060);
+  assert.equal(at(1070, 0.3), false);
 });
 
 test('ämnen som inte nämnts på keepSeconds försvinner ur listan', () => {

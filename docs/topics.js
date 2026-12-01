@@ -42,6 +42,7 @@ export const DEFAULT_TOPICS = {
   keepSeconds: 15 * 60,   // ett ämne som inte nämnts på så länge försvinner ur listan
   activeSeconds: 90,      // "pratas om nu": med i senaste svaret, med vikt ≥ activeWeight
   activeWeight: 0.4,
+  activeReleaseWeight: 0.25, // ett ämne som redan pratas om släcks först under den här vikten
   maxShown: 8,
 };
 
@@ -64,7 +65,9 @@ Skriv på lättläst svenska:
 - Tilltala inte läsaren och skriv inte "transkriptet".
 
 Återanvänd namnen från föregående ämneslista när ämnet är detsamma, så att det är lätt \
-att känna igen. Hitta inte på något som inte sägs. Gissa inte när transkriptet är \
+att känna igen. Har inget nytt sagts om ett ämne sedan förra listan: skriv dess summary \
+från föregående lista ordagrant, så att texten inte byts ut i onödan. Ändra den bara när \
+något nytt har sagts. Hitta inte på något som inte sägs. Gissa inte när transkriptet är \
 otydligt: hoppa över det, och skriv inte att något är svårt att höra. Om det inte går \
 att säga vad samtalet handlar om, returnera en tom lista.
 
@@ -209,8 +212,8 @@ export class TopicLayer {
         score: this.scoreAt(t, now),
         firstSeen: t.firstSeen,
         lastMentioned: t.lastMentioned,
-        // Pratas om nu: med i senaste svaret från Claude, med tydlig vikt.
-        active: t.lastMentioned === this.lastSuccessAt && t.lastWeight >= this.cfg.activeWeight
+        // Pratas om nu: med i senaste svaret från Claude, med tydlig vikt (se apply).
+        active: t.live && t.lastMentioned === this.lastSuccessAt
           && now - t.lastMentioned <= this.cfg.activeSeconds,
       });
     }
@@ -239,6 +242,7 @@ export class TopicLayer {
         firstSeen: Number.isFinite(t.firstSeen) ? t.firstSeen : t.updated,
         lastMentioned: Number.isFinite(t.lastMentioned) ? t.lastMentioned : t.updated,
         lastWeight: Number.isFinite(t.lastWeight) ? t.lastWeight : 0,
+        live: typeof t.live === 'boolean' ? t.live : (Number(t.lastWeight) || 0) >= this.cfg.activeWeight,
       });
     }
     this.now = data.now?.text ? { text: data.now.text, at: data.now.at } : null;
@@ -276,7 +280,7 @@ export class TopicLayer {
 
   buildRequest(transcript, now = this.clock()) {
     const previous = this.current(now).sort((a, b) => b.lastMentioned - a.lastMentioned).slice(0, 12).map((t) => ({
-      label: t.label, weight: Math.round(t.score * 100) / 100, keywords: t.keywords.slice(0, 8),
+      label: t.label, summary: t.summary, weight: Math.round(t.score * 100) / 100, keywords: t.keywords.slice(0, 8),
     }));
     const user = 'Föregående ämneslista (återanvänd namnen när ämnet är detsamma):\n'
       + `${previous.length ? JSON.stringify(previous) : '(inga ännu)'}\n\n`
@@ -307,24 +311,30 @@ export class TopicLayer {
 
   async call(transcript, now) {
     const body = this.buildRequest(transcript, now);
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), this.cfg.timeoutSeconds * 1000);
     const started = performance.now();
-    let resp;
-    try {
-      resp = await this.fetch(API_URL, {
-        method: 'POST', headers: this.headers(), body: JSON.stringify(body), signal: ctrl.signal,
-      });
-    } catch (err) {
-      // Nätverksfel (inget nät, DNS, CORS) och timeout.
-      throw new TopicError('offline', err.name === 'AbortError' ? 'Timeout' : (err.message || 'Nätverksfel'));
-    } finally {
-      clearTimeout(timer);
-    }
-
-    if (resp.status !== 200) throw new TopicError('error', `HTTP ${resp.status}: ${await errorMessage(resp)}`);
-    let data;
-    try { data = await resp.json(); } catch { throw new TopicError('error', 'Ogiltig JSON i svaret'); }
+    // Timeouten gäller tills hela svaret är läst, inte bara tills svarshuvudet kommit.
+    const data = await this.withTimeout(async (signal) => {
+      let resp;
+      try {
+        resp = await this.fetch(API_URL, {
+          method: 'POST', headers: this.headers(), body: JSON.stringify(body), signal,
+        });
+      } catch (err) {
+        // Nätverksfel (inget nät, DNS, CORS) och timeout.
+        throw new TopicError('offline', signal.aborted ? 'Timeout' : (err.message || 'Nätverksfel'));
+      }
+      if (resp.status !== 200) {
+        const msg = await errorMessage(resp);
+        if (signal.aborted) throw new TopicError('offline', 'Timeout');
+        throw new TopicError('error', `HTTP ${resp.status}: ${msg}`);
+      }
+      try {
+        return await resp.json();
+      } catch (err) {
+        if (signal.aborted) throw new TopicError('offline', 'Timeout');
+        throw new TopicError('offline', `Svaret avbröts: ${err.message || 'ogiltig JSON'}`);
+      }
+    });
 
     const u = data.usage || {};
     this.usage.calls++;
@@ -352,14 +362,29 @@ export class TopicLayer {
     throw new TopicError('error', `Inget ${TOOL_NAME}-anrop i svaret (stop_reason=${data.stop_reason})`);
   }
 
+  /** Kör fn(signal) och avbryt efter timeoutSeconds. */
+  async withTimeout(fn) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), this.cfg.timeoutSeconds * 1000);
+    try {
+      return await fn(ctrl.signal);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /** Kolla att nyckeln fungerar utan att kosta något (listar modeller). */
   async testKey() {
     try {
-      const resp = await this.fetch('https://api.anthropic.com/v1/models?limit=1', { headers: this.headers() });
-      if (resp.ok) return { ok: true, message: 'Nyckeln fungerar.' };
-      return { ok: false, message: `HTTP ${resp.status}: ${await errorMessage(resp)}` };
+      return await this.withTimeout(async (signal) => {
+        const resp = await this.fetch('https://api.anthropic.com/v1/models?limit=1', { headers: this.headers(), signal });
+        if (resp.ok) return { ok: true, message: 'Nyckeln fungerar.' };
+        const msg = await errorMessage(resp);
+        if (signal.aborted) return { ok: false, message: 'Inget svar från Anthropic. Kontrollera nätet.' };
+        return { ok: false, message: `HTTP ${resp.status}: ${msg}` };
+      });
     } catch (err) {
-      return { ok: false, message: `Nätverksfel: ${err.message}` };
+      return { ok: false, message: err.name === 'AbortError' ? 'Inget svar från Anthropic. Kontrollera nätet.' : `Nätverksfel: ${err.message}` };
     }
   }
 
@@ -401,9 +426,14 @@ export class TopicLayer {
       if (!existing) {
         this.topics.set(key, {
           label, score: weight, updated: now, keywords: kws, summary,
-          firstSeen: now, lastMentioned: now, lastWeight: weight,
+          firstSeen: now, lastMentioned: now, lastWeight: weight, live: weight >= this.cfg.activeWeight,
         });
       } else {
+        // Släpar efter (hysteres): pratas redan om ämnet räcker en lägre vikt för att
+        // märket ska sitta kvar, så att det inte blinkar av och på kring en enda gräns.
+        const wasLive = existing.live && existing.lastMentioned === this.lastSuccessAt
+          && now - existing.lastMentioned <= this.cfg.activeSeconds;
+        existing.live = weight >= (wasLive ? this.cfg.activeReleaseWeight : this.cfg.activeWeight);
         existing.score = 0.5 * this.scoreAt(existing, now) + 0.5 * weight;
         existing.updated = now;
         existing.lastMentioned = now;
@@ -412,6 +442,7 @@ export class TopicLayer {
         if (summary) existing.summary = summary;
       }
     }
+    for (const [key, t] of this.topics) if (!used.has(key)) t.live = false;
     this.lastSuccessAt = now;
   }
 
